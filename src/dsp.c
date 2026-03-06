@@ -111,28 +111,24 @@ static unsigned int fft_size = 0;
 static unsigned int fft_log2n = 0;
 static unsigned int overlap_size = 0;
 static const arm_cfft_instance_q31 *fft_instance = NULL;
+static unsigned int ir_boost_bits = 0;
 
 /*
  * Gain compensation for CMSIS-DSP Q31 fixed-point pipeline.
  *
  * Each arm_cfft_q31 (forward or inverse) scales output by 1/N, losing
- * log2(N) bits.  arm_cmplx_mult_cmplx_q31 returns Q2.30 (>> 32 instead
- * of >> 31), losing 1 additional bit.
+ * log2(N) bits.  arm_cmplx_mult_cmplx_q31 outputs 3.29 format (>>33),
+ * losing 2 additional bits vs Q31.
  *
- * Total bits lost: 2 * log2(N) + 1.
+ * Total bits to recover: 2 * log2(N) + 2 - ir_boost_bits.
+ * ir_boost_bits is the left-shift applied to IR FFT bins at load time
+ * to maximize Q31 utilization and reduce IFFT rounding noise.
  *
- * Recovery is split across three stages to avoid Q31 overflow:
- *   POST_CMULT_SHIFT  — after complex multiply, before IFFT
- *   POST_IFFT_SHIFT   — after IFFT, before output extraction
- *   OUTPUT_MAKEUP_BITS — folded into the Q31-to-int16 conversion
- *
- * Total recovered: (log2N - 1) + (log2N - 2) + 5 = 2*log2N + 2.
- * Net gain: +1 bit (6 dB above unity convolution gain).
+ * All gain recovery is applied at the Q31-to-int16 output conversion
+ * where clamping prevents overflow.  No intermediate shifts are used,
+ * because even small left-shifts in the frequency domain can overflow
+ * Q31 on bins with concentrated energy.
  */
-#define POST_CMULT_SHIFT(log2n)    ((log2n) - 1)
-#define POST_IFFT_SHIFT(log2n)     ((log2n) - 2)
-#define OUTPUT_MAKEUP_BITS         5
-#define OUTPUT_NET_SHIFT           (16 - OUTPUT_MAKEUP_BITS)  /* Q31 -> int16 */
 
 static unsigned int calculate_next_power_of_2(unsigned int n)
 {
@@ -236,18 +232,8 @@ static void dsp_process_freq_domain(int16_t *out, int16_t *in)
 	/* Complex multiply with IR frequency response */
 	arm_cmplx_mult_cmplx_q31(input_fft, ir_fft, output_fft, fft_size);
 
-	/* Recover gain lost by forward FFT (1/N) and Q2.30 multiply (1/2) */
-	for (i = 0; i < fft_size * 2; i++) {
-		output_fft[i] = output_fft[i] << POST_CMULT_SHIFT(fft_log2n);
-	}
-
 	/* IFFT */
 	arm_cfft_q31(fft_instance, output_fft, 1, 1);
-
-	/* Recover gain lost by inverse FFT (1/N) */
-	for (i = 0; i < fft_size * 2; i++) {
-		output_fft[i] = output_fft[i] << POST_IFFT_SHIFT(fft_log2n);
-	}
 
 	/* Extract real part from complex output */
 	for (i = 0; i < fft_size; i++) {
@@ -262,15 +248,26 @@ static void dsp_process_freq_domain(int16_t *out, int16_t *in)
 		overlap_buffer[i] = work_buffer[DSP_BUFFER_SIZE + i];
 	}
 
-	/* Convert Q31 back to int16 with OUTPUT_MAKEUP_BITS of extra gain */
-	for (i = 0; i < DSP_BUFFER_SIZE; i++) {
-		q31_t val = work_buffer[i] >> OUTPUT_NET_SHIFT;
-		if (val > 32767) {
-			out[i] = 32767;
-		} else if (val < -32768) {
-			out[i] = -32768;
-		} else {
-			out[i] = (int16_t)val;
+	/* Convert Q31 to int16 with all gain compensation applied here.
+	 * Normal Q31->int16 is >>16; left-shift by gain_bits recovers
+	 * the 2*log2(N)+2 bits lost by the two FFT passes and >>33 multiply.
+	 * Use int64_t to avoid overflow before clamping. */
+	{
+		unsigned int gain_bits = 2 * fft_log2n + 2 - ir_boost_bits;
+		for (i = 0; i < DSP_BUFFER_SIZE; i++) {
+			int64_t val;
+			if (gain_bits <= 16) {
+				val = (int64_t)work_buffer[i] >> (16 - gain_bits);
+			} else {
+				val = (int64_t)work_buffer[i] << (gain_bits - 16);
+			}
+			if (val > 32767) {
+				out[i] = 32767;
+			} else if (val < -32768) {
+				out[i] = -32768;
+			} else {
+				out[i] = (int16_t)val;
+			}
 		}
 	}
 }
@@ -306,10 +303,27 @@ void dsp_loadIR(const int *ir, unsigned int length, unsigned int fs)
 		return;
 	}
 
-	/* Copy IR to padded buffer and zero-pad */
+	/* Copy IR to padded buffer */
 	for (i = 0; i < actualLength; i++) {
 		work_buffer[i] = (q31_t)ir[i];
 	}
+
+	/* Normalize IR: scale peak to -15 dB below Q31_MAX
+	 * 0x16A09E66 ≈ 0x20000000 / sqrt(2), i.e. -9 dB below old target */
+	{
+		q31_t peak = 0;
+		for (i = 0; i < actualLength; i++) {
+			q31_t v = work_buffer[i] < 0 ? -work_buffer[i] : work_buffer[i];
+			if (v > peak) peak = v;
+		}
+		if (peak > 0) {
+			for (i = 0; i < actualLength; i++) {
+				work_buffer[i] = (q31_t)(((int64_t)work_buffer[i] * 0x16A09E66LL) / peak);
+			}
+		}
+	}
+
+	/* Zero-pad */
 	memset(&work_buffer[actualLength], 0,
 	       (fft_size - actualLength) * sizeof(q31_t));
 
@@ -322,11 +336,37 @@ void dsp_loadIR(const int *ir, unsigned int length, unsigned int fs)
 	/* FFT of IR */
 	arm_cfft_q31(fft_instance, ir_fft, 0, 1);
 
+	/* Remove DC from IR frequency response (cabs don't reproduce DC) */
+	ir_fft[0] = 0;
+	ir_fft[1] = 0;
+
+	/* Boost IR frequency bins to maximize Q31 utilization.
+	 * Reduces IFFT rounding noise by operating on larger values.
+	 * Zero runtime cost — computed once at IR load. */
+	{
+		q31_t peak_bin = 0;
+		for (i = 0; i < fft_size * 2; i++) {
+			q31_t v = ir_fft[i] < 0 ? -ir_fft[i] : ir_fft[i];
+			if (v > peak_bin) peak_bin = v;
+		}
+		ir_boost_bits = 0;
+		if (peak_bin > 0) {
+			q31_t shifted = peak_bin;
+			while (shifted <= (q31_t)0x3FFFFFFF && ir_boost_bits < 2 * fft_log2n + 2) {
+				shifted <<= 1;
+				ir_boost_bits++;
+			}
+		}
+		if (ir_boost_bits > 0) {
+			for (i = 0; i < fft_size * 2; i++) {
+				ir_fft[i] <<= ir_boost_bits;
+			}
+		}
+	}
+
 	/* Clear overlap buffer */
 	memset(overlap_buffer, 0, overlap_size * sizeof(q31_t));
 
-	HIROIC_LOG("IR loaded: %u samples, FFT %u, ir[0..3]=%d %d %d %d\n",
-	       actualLength, fft_size,
-	       (int)work_buffer[0], (int)work_buffer[1],
-	       (int)work_buffer[2], (int)work_buffer[3]);
+	HIROIC_LOG("IR loaded: %u samples, FFT %u, boost %u bits, gain_bits %u\n",
+	       actualLength, fft_size, ir_boost_bits, 2 * fft_log2n + 2 - ir_boost_bits);
 }
